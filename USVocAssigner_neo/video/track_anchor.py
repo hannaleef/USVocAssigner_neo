@@ -81,7 +81,7 @@ def save_anchor_mapping(track_to_mouse: dict, mouse_to_channel: dict | None = No
     return mapping
 
 
-def validate_audio_video_mapping(mapping: dict, channel_subjects: dict):
+def validate_audio_video_mapping(mapping: dict, channel_subjects: dict, allow_partial=False):
     """Explicit 1-to-1 association for wearable/per-subject audio channels.
 
     channel_subjects: {"ch1": "mouse_A", "ch2": "mouse_B"}
@@ -97,7 +97,11 @@ def validate_audio_video_mapping(mapping: dict, channel_subjects: dict):
         raise ValueError("Audio Subject IDs must be unique.")
     tracks = mapping.get("track_to_mouse") or {}
     channels = mapping.get("mouse_to_channel") or {}
-    if not tracks or set(tracks.values()) != set(expected):
+    if allow_partial:
+        if not set(tracks.values()).issubset(expected):
+            raise ValueError("Mapped Subject IDs no longer exist in Audio channels.")
+        expected = {subject: ch for subject, ch in expected.items() if subject in tracks.values()}
+    if (not tracks and not allow_partial) or set(tracks.values()) != set(expected):
         raise ValueError(
             "Video tracks must map one-to-one to the current Audio Subject IDs."
         )

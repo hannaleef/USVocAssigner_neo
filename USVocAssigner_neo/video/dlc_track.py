@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Callable
 
-RUNTIME_REVISION = "superanimal-cpu-v1"
+RUNTIME_REVISION = "superanimal-auto-v2"
 DLC_DEPENDENCIES = ["deeplabcut[modelzoo]==3.0.0", "tables>=3.9"]
 PYTHON_VERSION = "3.12"
 
@@ -181,8 +181,8 @@ def ensure_superanimal_environment(
         raise RuntimeError(f"Managed Python missing: {python}")
     _subprocess_logged(
         [str(uv), "--no-config", "pip", "install", "--python",
-         str(python), *DLC_DEPENDENCIES],
-        log, "2/3 · Download DeepLabCut and dependencies", env, progress,
+         str(python), "--torch-backend=auto", *DLC_DEPENDENCIES],
+        log, "2/3 · Detect GPU driver and install compatible PyTorch + DeepLabCut", env, progress,
     )
     _subprocess_logged(
         [str(python), "-c",

@@ -242,9 +242,22 @@ def main():
     restore_monitor = _hook_frame_progress(total_frames)
     try:
         from deeplabcut.modelzoo.video_inference import video_inference_superanimal
+        import torch
+        device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        if device.startswith("cuda"):
+            # Verify an actual CUDA operation before beginning a long video.
+            torch.ones(1, device=device).add_(1)
+            torch.cuda.synchronize()
+            device_name = torch.cuda.get_device_name(0)
+        else:
+            device_name = "CPU (CUDA unavailable; check NVIDIA driver and installation log)"
+        _emit_progress(kind="stage", stage="device",
+                       message=f"Inference device: {device_name}")
+        print(f"Inference device: {device}; {device_name}; torch={torch.__version__}", flush=True)
         print("Starting SuperAnimal inference...", flush=True)
         video_inference_superanimal(
             videos=[str(video)],
+            device=device,
             superanimal_name="superanimal_topviewmouse",
             model_name="hrnet_w32",
             detector_name="fasterrcnn_resnet50_fpn_v2",
@@ -271,6 +284,8 @@ def main():
     (out / "tracking_superanimal_metadata.json").write_text(
         json.dumps({
             "source_video": str(video),
+            "device": device,
+            "device_name": device_name,
             "source_h5": str(candidates[0]),
             "tracking_csv": str(destination),
             "min_score": args.min_score,

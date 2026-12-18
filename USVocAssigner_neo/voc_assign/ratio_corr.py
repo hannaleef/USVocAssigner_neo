@@ -16,6 +16,7 @@ class GeometryConfig:
     back_loss_db: float = 0.0        # 방향성 세기. 0이면 비활성.
     max_error_db: float = 12.0       # 후보 채널 패턴의 허용 RMSE (검증 전)
     min_gap_db: float = 2.0          # 최고-차점 RMSE 차이 기준 (검증 전)
+    calibration_info: dict | None = None  # Provenance of estimated/manual scale.
     min_distance_m: float = 0.01     # log(0) 예방
 
     def __post_init__(self):
@@ -296,6 +297,40 @@ def empirical_decision(r_corr, threshold: EmpiricalThreshold, id_a, id_b):
     if r_corr < low:
         return id_b
     return None
+
+
+def match_validation_events(results, ground_times, tolerance_s=0.005):
+    """Match as many intervals one-to-one as possible, then minimize boundary error."""
+    from scipy.sparse import csr_matrix
+    from scipy.sparse.csgraph import min_weight_full_bipartite_matching
+
+    count, n_truth = len(results), len(ground_times)
+    if not count or not n_truth:
+        return []
+    order = np.argsort(ground_times[:, 0], kind="stable")
+    starts = ground_times[order, 0]
+    # An unmatched prediction gets its own dummy column. Its cost exceeds
+    # the sum of all feasible real-edge costs, so coverage takes priority.
+    limit = tolerance_s + 1e-12
+    unmatched_cost = (count + 1) * (1 + 2 * limit)
+    rows, columns, costs = [], [], []
+    for i, result in enumerate(results):
+        onset, offset = result.event.onset_s, result.event.offset_s
+        left = np.searchsorted(starts, onset - limit)
+        right = np.searchsorted(starts, onset + limit, side="right")
+        for j in order[left:right]:
+            end_error = abs(ground_times[j, 1] - offset)
+            if end_error <= limit:
+                rows.append(i)
+                columns.append(j)
+                # Sparse matching treats a zero weight as a missing edge.
+                costs.append(1 + abs(ground_times[j, 0] - onset) + end_error)
+        rows.append(i)
+        columns.append(n_truth + i)
+        costs.append(unmatched_cost)
+    graph = csr_matrix((costs, (rows, columns)), shape=(count, n_truth + count))
+    predicted, matched = min_weight_full_bipartite_matching(graph)
+    return [(i, j) for i, j in zip(predicted, matched) if j < n_truth]
 
 
 def validate_empirical_predictions(predicted, ground_truth):

@@ -186,40 +186,56 @@ from .ratio_corr import (
 )
 
 
-def _tracked_pair_at_audio(event, tracking_df, anchor_mapping, sync,
-                           id_a, id_b, tolerance_s=0.06,
-                           require_orientation=True):
-    """Find two annotated mice in the synchronized video frame.
-
-    Returns (nose_A, nose_B, forward_A, forward_B) in pixel coordinates.
-    SLEAP track_id is NOT assumed to be equal to mouse_id.
-    """
-    time_video_s = sync.audio_to_video((event.onset_s + event.offset_s)/2)
-    current = _nearest_frame_rows(tracking_df, time_video_s, tolerance_s)
-    if current is None:
-        return None
-    track_to_mouse = anchor_mapping.get("track_to_mouse", {})
-    positions = {}
-    for _, row in current.iterrows():
-        mouse = track_to_mouse.get(str(row.get("track_id")))
-        if mouse not in (id_a, id_b):
-            continue
-        # Distance-only는 nose 좌표만 있어도 계산 가능하도록 한다.
-        # Geometry 모드에는 torso 좌표를 통한 방향 벡터가 반드시 필요하다.
-        required = ("nose_x", "nose_y")
-        if require_orientation:
-            required += ("torso_x", "torso_y")
-        if any(field not in current.columns or pd.isna(row[field]) for field in required):
-            continue
-        nose = np.array([row.nose_x, row.nose_y], float)
-        if require_orientation:
-            forward = nose - np.array([row.torso_x, row.torso_y], float)
-        else:
-            forward = np.array([1.0, 0.0])  # 거리 모드에서 방향값은 사용되지 않음.
-        positions[mouse] = (nose, forward)
-    if not all(mid in positions for mid in (id_a, id_b)):
-        return None
-    return positions[id_a][0], positions[id_b][0], positions[id_a][1], positions[id_b][1]
+def _find_tracked_pair(tracks, times, target_s, mapping, subjects, orientation,
+                       tolerance_s=0.060):
+    """Return two observed poses from ONE eligible frame nearest the event midpoint."""
+    lo, hi = np.searchsorted(times, [target_s - tolerance_s - 1e-10,
+                                     target_s + tolerance_s + 1e-10])
+    nearby = tracks.iloc[lo:hi]
+    stamp = f"video_target={target_s:.4f}s"
+    if nearby.empty:
+        return None, f"no tracking frame within {tolerance_s*1000:g} ms; {stamp}"
+    fields = ["nose_x", "nose_y"] + (["torso_x", "torso_y"] if orientation else [])
+    missing = set(fields).difference(nearby.columns)
+    if missing:
+        return None, f"missing tracking columns {', '.join(sorted(missing))}; {stamp}"
+    frames = sorted(nearby.groupby("frame_idx", sort=False),
+                    key=lambda item: (abs(float(item[1].time_video_s.iloc[0]) - target_s), item[0]))
+    best_failure = (0, "mapped tracks absent")
+    for frame_idx, frame in frames:
+        mapped = frame.track_id.map(lambda value: mapping.get(str(value)))
+        reasons, poses, sources = [], [], []
+        for subject in subjects:
+            rows = frame.loc[mapped == subject, fields]
+            if len(rows) != 1:
+                reasons.append(f"{subject}: " + ("duplicate detections" if len(rows) else "mapped track absent"))
+                continue
+            values = rows.iloc[0].to_numpy(dtype=float)
+            if not np.isfinite(values[:2]).all():
+                reasons.append(f"{subject}: missing nose")
+                continue
+            nose = values[:2]
+            heading = nose - values[2:] if orientation else None
+            if orientation and (not np.isfinite(heading).all() or np.linalg.norm(heading) <= 1e-12):
+                reasons.append(f"{subject}: missing or degenerate torso direction")
+                continue
+            poses.append((nose, heading))
+            if "pose_source" in frame:
+                label = frame.loc[mapped == subject, "pose_source"].iloc[0]
+                if pd.notna(label):
+                    sources.append(f"{subject}={label}")
+        when = float(frame.time_video_s.iloc[0])
+        details = f"{stamp}; frame={frame_idx}; delta_ms={(when-target_s)*1000:+.1f}"
+        if sources:
+            details += "; pose_source=" + ",".join(sources)
+        if not reasons and not np.array_equal(poses[0][0], poses[1][0]):
+            return (poses[0][0], poses[1][0], poses[0][1], poses[1][1]), details
+        if not reasons:
+            reasons.append("coincident nose positions")
+        rank = 1 + int(mapped.isin(subjects).sum()) + 3 * len(poses)
+        if rank > best_failure[0]:
+            best_failure = (rank, f"{', '.join(reasons)}; {details}")
+    return None, best_failure[1]
 
 
 def empirical_ratio_assignment(baseline_results, tracking_df, anchor_mapping,
@@ -239,19 +255,22 @@ def empirical_ratio_assignment(baseline_results, tracking_df, anchor_mapping,
     if len(set(channel_subjects.values())) != 2:
         raise ValueError("Both channels need distinct real subject IDs.")
     (channel_a, id_a), (channel_b, id_b) = list(channel_subjects.items())
+    tracks = tracking_df.sort_values("time_video_s", kind="stable").dropna(subset=["time_video_s"])
+    times = tracks.time_video_s.to_numpy(dtype=float)
     results = []
     for baseline in baseline_results:
-        pair = _tracked_pair_at_audio(
-            baseline.event, tracking_df, anchor_mapping, sync, id_a, id_b,
-            require_orientation=not distance_only
-        )
-        if pair is None or not all(
-            np.isfinite(baseline.levels_db.get(cid, np.nan))
-            for cid in (channel_a, channel_b)
-        ):
+        invalid = [cid for cid in (channel_a, channel_b)
+                   if not np.isfinite(baseline.levels_db.get(cid, np.nan))]
+        if invalid:
+            results.append(replace(baseline, method="empirical-unassigned", mouse_id=None,
+                                   reason="no finite audio level: " + ", ".join(invalid)))
+            continue
+        target = sync.audio_to_video((baseline.event.onset_s + baseline.event.offset_s) / 2)
+        pair, frame_note = _find_tracked_pair(tracks, times, target, anchor_mapping["track_to_mouse"],
+                                              (id_a, id_b), not distance_only)
+        if pair is None:
             results.append(replace(baseline, method="empirical-unassigned",
-                                   mouse_id=None,
-                                   reason="No synchronized two-mouse frame/level"))
+                                   mouse_id=None, reason=frame_note))
             continue
         nose_a, nose_b, heading_a, heading_b = pair
         try:
@@ -273,9 +292,9 @@ def empirical_ratio_assignment(baseline_results, tracking_df, anchor_mapping,
                 p_a, p_b, u_a, u_b, empirical, distance_only
             )
             mouse = empirical_decision(r_corr, threshold, id_a, id_b)
-        except (ValueError, ZeroDivisionError, FloatingPointError):
+        except (ValueError, ZeroDivisionError, FloatingPointError) as exc:
             results.append(replace(baseline, method="empirical-unassigned",
-                                   mouse_id=None, reason="invalid geometry"))
+                                   mouse_id=None, reason=f"invalid geometry: {exc}; {frame_note}"))
             continue
         method = "distance-weight" if distance_only else "geometry-weight"
         weighting = (
@@ -288,12 +307,13 @@ def empirical_ratio_assignment(baseline_results, tracking_df, anchor_mapping,
         )
         results.append(replace(
             baseline, method=method, mouse_id=mouse,
-            reason=(f"R_corr={r_corr:+.4f} log-unit; "
+            reason=(f"{frame_note}; scale_source={(geometry.calibration_info or {}).get('method', 'provided_transform')}; "
+                    f"R_corr={r_corr:+.4f} log-unit; "
                     f"{weighting}; omega_safe={weights['omega_safe']:.3f}; "
                     f"center={threshold.r_mid:+.3f} log; "
                     f"half_width={threshold.half_width:.4f} log; "
                     f"threshold_source={'manual' if threshold.manual_margin is not None else 'legacy-fit'}; "
-                    f"{'assigned' if mouse else 'unassigned'}"),
+                    f"{'assigned' if mouse else 'unassigned: within corrected threshold'}"),
             candidate_errors_db={**baseline.candidate_errors_db,
                                  "R_corr_log": r_corr,
                                  "omega_d": weights["omega_d"],

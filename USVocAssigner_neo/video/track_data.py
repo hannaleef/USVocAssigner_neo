@@ -3,7 +3,33 @@
 # Hungarian은 프레임당 거리 최소 매칭이며 교차·가림에서 ID swap이 가능하다.
 import numpy as np
 import pandas as pd
+from pathlib import Path
 from scipy.optimize import linear_sum_assignment
+
+
+def with_reviewed_poses(tracks, review, video, mapping, fps):
+    """Overlay explicit per-frame landmark reviews for this exact video/ID mapping."""
+    if not review or not video or Path(review["video"]).resolve() != Path(video).resolve():
+        return tracks
+    if not fps or not np.isclose(float(review["fps"]), fps, rtol=0, atol=0.001):
+        return tracks
+    replacements = []
+    for point in review.get("points", []):
+        track = str(point["track_id"])
+        if mapping.get(track) != point["subject_id"]:
+            continue
+        frame = int(point["frame_idx"])
+        coords = {k: float(point[k]) for k in ("nose_x", "nose_y", "torso_x", "torso_y")}
+        if frame != point["frame_idx"] or frame < 0 or not np.isfinite(list(coords.values())).all():
+            raise ValueError("Invalid reviewed frame or landmark coordinates.")
+        replacements.append(dict(track_id=track, frame_idx=frame, time_video_s=frame/fps,
+                                 pose_source="visual_review_approx", **coords))
+    if not replacements:
+        return tracks
+    keys = ["frame_idx", "track_id"]
+    updated = pd.DataFrame(replacements).drop_duplicates(keys, keep="last")
+    keep = ~pd.MultiIndex.from_frame(tracks[keys]).isin(pd.MultiIndex.from_frame(updated[keys]))
+    return pd.concat([tracks.loc[keep], updated], ignore_index=True)
 
 
 def prepare_tracks(raw_df: pd.DataFrame, fps: float) -> pd.DataFrame:

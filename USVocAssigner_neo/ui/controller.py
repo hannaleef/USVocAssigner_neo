@@ -46,6 +46,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
 from .ui_mainwindow import Ui_MainWindow
+from .geometry_editor import GeometryEditor, settings_to_dict, settings_from_dict
 from audio.data_load import (
     load_audio, load_labels, inspect_delimited_file, read_delimited_table
 )
@@ -54,7 +55,7 @@ from audio.aud_process import (
     window_spectrogram, load_frequency_response_csv,
     calibration_band_level_db
 )
-from video.track_data import process_tracking_data
+from video.track_data import process_tracking_data, with_reviewed_poses
 from video.track_anchor import (
     select_anchor_frame, draw_anchor_frame, save_anchor_mapping,
     validate_audio_video_mapping
@@ -1129,6 +1130,7 @@ class MainWindow(QMainWindow):
         self.results = []
         self.analysis_generation = 0  # 설정이 바뀐 뒤 도착하는 이전 분석 결과를 무시.
         self.tracking_df = None
+        self.pose_review = None
         self.anchor_mapping = None
         self.geometry = None
         self.empirical_cfg = None
@@ -2571,8 +2573,8 @@ class MainWindow(QMainWindow):
             Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight
         )
 
-        self.geometry_button = QPushButton("Load geometry.json", self.ui.settings_panel)
-        self.geometry_button.setToolTip("마이크 실측 좌표와 camera homography를 로드.")
+        self.geometry_button = QPushButton("Geometry 직접 입력 / JSON 가져오기", self.ui.settings_panel)
+        self.geometry_button.setToolTip("파일 없이 길이·계수와 영상 좌표 변환을 직접 입력합니다.")
         self.ui.verticalLayout_5.addWidget(self.geometry_button)
         self.label_geometry = QLabel("Geometry: none (ratio-only)", self.ui.settings_panel)
         self.ui.verticalLayout_5.addWidget(self.label_geometry)
@@ -2727,7 +2729,7 @@ class MainWindow(QMainWindow):
         self.reset_sync_button.clicked.connect(self.reset_sync_starts)
         self.apply_manual_sync_button.clicked.connect(self.apply_manual_sync)
         self._refresh_sync_labels()
-        self.geometry_button.clicked.connect(self.open_geometry)
+        self.geometry_button.clicked.connect(self.edit_geometry)
         self.anchor_button.clicked.connect(self.review_anchor)
         self._update_audio_video_mapping_status()
         self.manual_ratio_threshold_spin.valueChanged.connect(
@@ -2887,9 +2889,13 @@ class MainWindow(QMainWindow):
     def _on_channel_structure_changed(self):
         """Changing audio channel order/count invalidates explicit video associations."""
         self.anchor_mapping = None
+        self.test_selected_channels = None
+        self.ratio_selected_channels = None
         self._update_audio_video_mapping_status()
         if hasattr(self, "label_geometry"):
             self.geometry = None
+            self.empirical_cfg = None
+            self.geometry_path = None
             self.label_geometry.setText("Geometry: none (channel list changed)")
             self._clear_sync_starts()
         if hasattr(self, "btn_audio_play"):
@@ -2914,7 +2920,7 @@ class MainWindow(QMainWindow):
             return
         try:
             subjects = self.channel_subjects()
-            validate_audio_video_mapping(self.anchor_mapping, subjects)
+            validate_audio_video_mapping(self.anchor_mapping, subjects, allow_partial=True)
             reverse = {
                 mouse: track for track, mouse in
                 self.anchor_mapping["track_to_mouse"].items()
@@ -2922,8 +2928,8 @@ class MainWindow(QMainWindow):
             self.label_anchor_mapping.setText(
                 "Audio ↔ Video:\n" + "\n".join(
                     f"{ch} · {mouse} ↔ {reverse[mouse]}"
-                    for ch, mouse in subjects.items()
-                )
+                    for ch, mouse in subjects.items() if mouse in reverse
+                ) + "\n선택하지 않은 오디오·영상 대상은 보정 분석에서 제외됩니다."
             )
         except (ValueError, KeyError) as exc:
             self.label_anchor_mapping.setText(
@@ -2936,18 +2942,27 @@ class MainWindow(QMainWindow):
         if self.anchor_mapping:
             try:
                 validate_audio_video_mapping(
-                    self.anchor_mapping, self.channel_subjects()
+                    self.anchor_mapping, self.channel_subjects(), allow_partial=True
                 )
             except (ValueError, KeyError):
                 self.anchor_mapping = None
+        self.test_selected_channels = None
+        self.ratio_selected_channels = None
         self._update_audio_video_mapping_status()
 
-    def channel_subjects(self):
+    def channel_subjects(self, channels=None):
         """사용자가 입력한 실험체 ID 매핑; empirical A/B는 두 개의 서로 다른 ID 필수."""
-        ids = [f.text().strip() for f in self.subject_fields]
-        if not all(ids) or len(ids) != len(set(ids)):
+        subjects = {f"ch{i}": field.text().strip()
+                    for i, field in enumerate(self.subject_fields, 1)
+                    if channels is None or f"ch{i}" in channels}
+        if not all(subjects.values()) or len(subjects) != len(set(subjects.values())):
             raise ValueError("Subject ID는 비어 있거나 중복될 수 없습니다.")
-        return {f"ch{i+1}": mid for i, mid in enumerate(ids)}
+        return subjects
+
+    def _ratio_result_subjects(self, rows):
+        channels = {cid for row in rows if row.method == "ratio-only"
+                    for cid in row.levels_db}
+        return self.channel_subjects(channels)
 
 
     def eventFilter(self, watched, event):
@@ -3454,7 +3469,7 @@ class MainWindow(QMainWindow):
     def _redraw_current_window(self, _=None):
         self.draw_audio(self.ui.slider_timeline_audio.value(), force=True)
 
-    def draw_audio(self, position_ms, force=False):
+    def draw_audio(self, position_ms, force=False, *, keep_window=False):
         """Move the playhead and roll the selected view without changing its width.
 
         A manually selected zoom retains its duration while playback continues.
@@ -3478,6 +3493,9 @@ class MainWindow(QMainWindow):
             return
 
         live = self._play_all_active or self._audio_preview_active
+        if keep_window:
+            self._queue_spectrogram_render(live=live)
+            return
         if self._manual_spec_range is not None:
             left_s, right_s = self._manual_spec_range
             width_ms = max(5, int(round((right_s-left_s)*1000.0)))
@@ -3841,6 +3859,9 @@ class MainWindow(QMainWindow):
             "measured video pass, excluding model download and CSV conversion."
         )
         layout.addWidget(self.superanimal_eta_label, 4, 0, 1, 3)
+        review_button = QPushButton("발성 프레임의 개체·좌표 검토…", host)
+        review_button.clicked.connect(self.review_event_poses)
+        layout.addWidget(review_button, 5, 0, 1, 3)
 
         self._dlc_started_at = None
         self._dlc_frame_state = None
@@ -4058,6 +4079,7 @@ class MainWindow(QMainWindow):
             raw = pd.read_csv(csv_path)
             tracked = process_tracking_data(raw, fps)
             self.tracking_df = tracked
+            self.pose_review = None
             self.tracking_path = csv_path
             self.tracking_csv_spec = None
             self.anchor_mapping = None
@@ -4122,6 +4144,7 @@ class MainWindow(QMainWindow):
             tracked = process_tracking_data(raw, fps)
             self.tracking_df = tracked
             self.tracking_path = path
+            self.pose_review = None
             self.tracking_csv_spec = csv_spec
             self.anchor_mapping = None
             self._invalidate_video_dependent_results()
@@ -4168,15 +4191,9 @@ class MainWindow(QMainWindow):
             ).copy()
             rows = self.tracking_df[self.tracking_df.frame_idx == frame_id]
             track_ids = sorted(
-                str(x) for x in rows.track_id.dropna().unique()
+                str(x) for x in self.tracking_df.track_id.dropna().unique()
                 if str(x).strip()
             )
-            if len(track_ids) < len(subjects):
-                raise ValueError(
-                    f"Anchor frame #{frame_id} has only {len(track_ids)} tracks "
-                    f"for {len(subjects)} audio subjects. "
-                    "Select a frame showing all mice or fix tracking first."
-                )
         except Exception as error:
             QMessageBox.critical(self, "Audio ↔ Video mapping", str(error))
             return
@@ -4185,9 +4202,8 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle(f"Confirm Audio ↔ Video subjects — frame #{frame_id}")
         layout = QVBoxLayout(dialog)
         intro = QLabel(
-            "Match each Audio Subject ID with the SLEAP Track ID shown in "
-            "the video preview. The track order is NOT assumed to match "
-            "audio channel order.", dialog
+            "분석할 Audio Subject만 영상 Track ID와 연결하세요. 파일 수와 마우스 수가 "
+            "달라도 됩니다. 나머지는 분석 제외로 두세요. 추적 ID 순서는 개체 신원을 뜻하지 않습니다.", dialog
         )
         intro.setWordWrap(True)
         layout.addWidget(intro)
@@ -4203,9 +4219,10 @@ class MainWindow(QMainWindow):
         existing = (self.anchor_mapping or {}).get("track_to_mouse", {})
         for channel_id, subject_id in subjects.items():
             combo = QComboBox(dialog)
-            combo.addItem("— Select video Track ID —", None)
+            combo.addItem("— 분석 제외 / 대응 마우스 없음 —", None)
             for track_id in track_ids:
-                combo.addItem(track_id, track_id)
+                visible = track_id in set(rows.track_id.astype(str))
+                combo.addItem(track_id + ("" if visible else " (현재 미리보기에 없음)"), track_id)
             old_track = next(
                 (track for track, mouse in existing.items()
                  if mouse == subject_id and track in track_ids), None
@@ -4219,8 +4236,8 @@ class MainWindow(QMainWindow):
             choices[channel_id] = combo
         layout.addLayout(form)
         info = QLabel(
-            "Each track can be selected once. Unselected extra video tracks "
-            "are ignored; the assignment model requires matched subjects.",
+            "사용하지 않을 오디오와 영상 개체는 제외할 수 있습니다. 보정 실행 때 연결된 두 개체를 "
+            "선택합니다. 미리보기에 없는 ID는 영상에서 개체를 확인한 경우에만 연결하세요.",
             dialog
         )
         info.setWordWrap(True)
@@ -4231,12 +4248,8 @@ class MainWindow(QMainWindow):
         )
 
         def check_and_accept():
-            selected = [choice.currentData() for choice in choices.values()]
-            if any(track is None for track in selected):
-                QMessageBox.warning(
-                    dialog, "Incomplete mapping", "Select a track for every Audio Subject ID."
-                )
-                return
+            selected = [choice.currentData() for choice in choices.values()
+                        if choice.currentData() is not None]
             if len(set(selected)) != len(selected):
                 QMessageBox.warning(
                     dialog, "Duplicate track", "Each Audio Subject ID needs a DIFFERENT video track."
@@ -4253,12 +4266,15 @@ class MainWindow(QMainWindow):
             track_to_mouse = {
                 choices[channel_id].currentData(): subject
                 for channel_id, subject in subjects.items()
+                if choices[channel_id].currentData() is not None
             }
             mouse_to_channel = {
                 subject: channel_id for channel_id, subject in subjects.items()
+                if choices[channel_id].currentData() is not None
             }
-            mapping = save_anchor_mapping(track_to_mouse, mouse_to_channel)
-            validate_audio_video_mapping(mapping, subjects)
+            mapping = (save_anchor_mapping(track_to_mouse, mouse_to_channel)
+                       if track_to_mouse else {"track_to_mouse": {}, "mouse_to_channel": {}})
+            validate_audio_video_mapping(mapping, subjects, allow_partial=True)
             self.anchor_mapping = mapping
             self._invalidate_video_dependent_results()
             self._update_audio_video_mapping_status()
@@ -4269,6 +4285,19 @@ class MainWindow(QMainWindow):
         except Exception as error:
             QMessageBox.critical(self, "Audio ↔ Video mapping", str(error))
 
+
+    def edit_geometry(self):
+        dialog = GeometryEditor(self.geometry, self.empirical_cfg, self,
+            tracking=self.tracking_df, video_path=self.ui.line_video_path.text().strip(),
+            track_ids=(list(self.anchor_mapping.get("track_to_mouse", {}))
+                       if self.anchor_mapping else None))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.geometry, self.empirical_cfg = dialog.result_settings
+        self.geometry_path = None
+        self._invalidate_video_dependent_results()
+        self.label_geometry.setText("Geometry: 직접 입력 완료 (세션에 저장)")
+        self.statusBar().showMessage("기하학 설정 적용 완료. 거리·각도 분석을 다시 실행하세요.", 8000)
 
     def open_geometry(self):
         """Load measured geometry and empirical weights; no threshold CSV.
@@ -4536,23 +4565,24 @@ class MainWindow(QMainWindow):
         else:
             self._invalidate_results()
 
-    def _audio_event_preflight(self):
+    def _audio_event_preflight(self, audio_dataset=None, selected_events=None):
         """라벨 시간/샘플 수가 실제 WAV의 분석 가능 구간과 일치하는지 검사.
 
         True이면 분석 가능. 전체 이벤트가 WAV 구간 밖이거나 n_fft보다 짧다면
         무의미한 unassigned 목록을 출력하지 않고 원인을 사용자에게 알려준다.
         """
-        loaded = [audio for audio in self.audio_slots if audio is not None]
-        if not loaded or not self.events:
+        events = self.events if selected_events is None else selected_events
+        loaded = [audio for audio in (self.audio_slots if audio_dataset is None else audio_dataset) if audio is not None]
+        if not loaded or not events:
             return True
         duration = min(audio.duration_s for audio in loaded)
         sr = min(audio.sr for audio in loaded)
         n_fft = self.ui.spin_n_fft.value()
         outside = sum(event.onset_s >= duration or event.offset_s > duration
-                      for event in self.events)
+                      for event in events)
         too_short = sum((event.offset_s - event.onset_s) * sr < n_fft
-                        for event in self.events)
-        if outside == len(self.events):
+                        for event in events)
+        if outside == len(events):
             QMessageBox.warning(
                 self, "USV label time scale mismatch",
                 f"모든 라벨의 시간이 WAV 길이({duration:.3f}s) 밖입니다. "
@@ -4560,7 +4590,7 @@ class MainWindow(QMainWindow):
                 "아닌지 확인하세요."
             )
             return False
-        if too_short == len(self.events):
+        if too_short == len(events):
             QMessageBox.warning(
                 self, "USV labels too short",
                 f"모든 이벤트가 n_fft={n_fft} 샘플보다 짧아 분석할 수 없습니다. "
@@ -4570,39 +4600,78 @@ class MainWindow(QMainWindow):
         if outside or too_short:
             self.statusBar().showMessage(
                 f"Warning: out-of-WAV labels {outside}, "
-                f"shorter-than-n_fft events {too_short} / {len(self.events)}.",
+                f"shorter-than-n_fft events {too_short} / {len(events)}.",
                 12000
             )
         return True
+
+    def _choose_analysis_inputs(self, corrected=False):
+        """Choose an audio subset; unselected channels need no files/labels."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("분석 대상 선택")
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("보정 분석: 연결된 두 개체를 선택하세요." if corrected else
+                                "오디오 분석에 포함할 채널을 선택하세요 (최소 2개)."))
+        saved = getattr(self, "test_selected_channels" if corrected else "ratio_selected_channels", None)
+        mapping = self.anchor_mapping or {}
+        matched = set((mapping.get("mouse_to_channel") or {}).values())
+        checks = {}
+        for i, audio in enumerate(self.audio_slots):
+            cid = f"ch{i+1}"
+            valid = audio is not None and bool(self.label_paths[i])
+            if corrected:
+                valid = valid and cid in matched
+            check = QCheckBox(f"{cid} | {self.subject_fields[i].text()}" +
+                              ("" if valid else " (오디오/라벨/연결 없음 — 제외)"))
+            check.setEnabled(valid)
+            check.setChecked(valid and (saved is None or cid in saved))
+            checks[i] = check
+            layout.addWidget(check)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        def accept_selection():
+            n = sum(x.isChecked() for x in checks.values())
+            if (corrected and n != 2) or (not corrected and n < 2):
+                QMessageBox.information(dialog, "분석 대상", "보정은 두 개체만 선택하세요. 사용하지 않는 대상은 제외하세요."
+                                        if corrected else "오디오 분석에는 최소 두 채널이 필요합니다.")
+                return
+            dialog.accept()
+        buttons.accepted.connect(accept_selection)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        indices = [i for i, check in checks.items() if check.isChecked()]
+        channels = [f"ch{i+1}" for i in indices]
+        audio = tuple(self.audio_slots[i] for i in indices)
+        events = tuple(merge_channel_events([self.label_events[i] for i in indices],
+                                           tolerance_s=0.005, min_iou=0.60))
+        if not events:
+            QMessageBox.information(self, "분석 대상", "선택한 채널에 분석할 발성 라벨이 없습니다.")
+            return None
+        if not self._audio_event_preflight(audio, events):
+            return None
+        try:
+            subjects = self.channel_subjects(channels)
+        except ValueError as error:
+            QMessageBox.warning(self, "Subject IDs", str(error))
+            return None
+        setattr(self, "test_selected_channels" if corrected else "ratio_selected_channels", channels)
+        return audio, events, subjects
 
     def run_analysis(self):
         """Default 탭: 영상과 무관하게 ratio-only 기준선 분석."""
         if self.analysis_busy:
             return
-        if len(self.audio_slots) < 2 or any(a is None for a in self.audio_slots):
-            QMessageBox.warning(self, "Audio", "오디오 파일이 모든 채널에 필요합니다.")
+        selection = self._choose_analysis_inputs()
+        if selection is None:
             return
-        if len(self.label_paths) != len(self.audio_slots) or not all(self.label_paths):
-            QMessageBox.warning(
-                self, "USV labels",
-                f"마이크 {len(self.audio_slots)}개에 대응하는 Label CSV/TXT "
-                "파일을 채널별로 모두 선택해야 합니다."
-            )
-            return
-        if not self.events:
-            QMessageBox.warning(
-                self, "USV labels",
-                "모든 채널의 라벨을 통합했지만 분석할 발성 이벤트가 없습니다."
-            )
-            return
-        if not self._audio_event_preflight():
-            return
+        audio, events, _ = selection
         self.analysis_mode = "ratio"
         self.analysis_busy = True
         self.ui.btn_run_analysis.setEnabled(False)
         job = ComputeJob(
             self.analysis_generation, run_assignment,
-            tuple(self.audio_slots), tuple(self.events),
+            audio, events,
             None, None, None, None,
             self.ui.spin_n_fft.value(), self.ui.spin_hop_length.value(),
             self.ratio_only_margin_spin.value(),
@@ -4648,13 +4717,12 @@ class MainWindow(QMainWindow):
         buffer = StringIO()
         # Ratio-only 불확실성 진단에 필요한 수치를 GUI에도 노출한다.
         # 3dB 미만 기각인지 입력/라벨 시간 문제로 NaN인지 즉시 구분 가능.
-        names = [
-            "onset_s", "offset_s", "subject_id", "channel_id",
-            "margin_db", "ch1_level_db", "ch2_level_db", "method", "reason"
-        ]
+        channels = sorted({ch for result in results for ch in result.levels_db})
+        names = ["onset_s", "offset_s", "subject_id", "channel_id", "margin_db"]
+        names += [f"{ch}_level_db" for ch in channels] + ["method", "reason"]
         writer = csv.DictWriter(buffer, fieldnames=names)
         writer.writeheader()
-        subjects = self.channel_subjects()
+        subjects = self._ratio_result_subjects(results)
         for result in results:
             # 보정 모드가 'unassigned'라고 기각한 결과를 이전 ratio 채널 ID로
             # 보충하면 잘못된 assignment가 생긴다. baseline 결과만 채널 mapping 사용.
@@ -4669,16 +4737,9 @@ class MainWindow(QMainWindow):
                 "channel_id": result.channel_id or "",
                 "margin_db": (f"{result.margin_db:.2f}"
                               if np.isfinite(result.margin_db) else "NaN"),
-                "ch1_level_db": (
-                    f"{result.levels_db['ch1']:.2f}"
-                    if np.isfinite(result.levels_db.get("ch1", np.nan))
-                    else "NaN"
-                ),
-                "ch2_level_db": (
-                    f"{result.levels_db['ch2']:.2f}"
-                    if np.isfinite(result.levels_db.get("ch2", np.nan))
-                    else "NaN"
-                ),
+                **{f"{ch}_level_db": (f"{result.levels_db[ch]:.2f}"
+                   if np.isfinite(result.levels_db.get(ch, np.nan)) else "NaN")
+                   for ch in channels},
                 "method": result.method, "reason": result.reason
             })
         return buffer.getvalue()
@@ -4693,8 +4754,10 @@ class MainWindow(QMainWindow):
         if path:
             try:
                 # Ratio, distance, geometry의 모든 결과를 한 파일에 함께 저장.
-                export_results_csv(path, self.analysis_results,
-                                   channel_subjects=self.channel_subjects())
+                subjects = self._ratio_result_subjects(
+                    row for rows in self.analysis_results.values() for row in rows
+                )
+                export_results_csv(path, self.analysis_results, channel_subjects=subjects)
                 self.statusBar().showMessage(f"Saved: {path}", 7000)
             except Exception as error:
                 QMessageBox.critical(self, "CSV export", str(error))
@@ -5295,6 +5358,34 @@ class MainWindow(QMainWindow):
                 self.ui.slider_timeline_audio.setValue(audio_ms)
             self.draw_audio(audio_ms)  # STFT recalculated only at window boundary
 
+    def review_event_poses(self):
+        from .pose_review import PoseReview
+        if not self.has_video or not self.video_fps or not self.anchor_mapping or not self._sync_is_ready():
+            QMessageBox.information(self, "좌표 검토", "영상, 동기화 기준점과 개체 연결이 필요해.")
+            return
+        selection = self._choose_analysis_inputs(corrected=True)
+        if not selection:
+            return
+        _, events, channels = selection
+        video = self.ui.line_video_path.text()
+        track_for = {v: k for k, v in self.anchor_mapping["track_to_mouse"].items()}
+        try:
+            dialog = PoseReview(video, self.video_fps, self.sync, events, list(channels.values()), self)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            context = dict(video=video, fps=self.video_fps)
+            old = self.pose_review or {}
+            points = {(p["frame_idx"], p["track_id"]): p for p in old.get("points", [])
+                      if old.get("video") == video and old.get("fps") == self.video_fps}
+            for record in dialog.records:
+                record["track_id"] = track_for[record["subject_id"]]
+                points[record["frame_idx"], record["track_id"]] = record
+            self.pose_review = dict(**context, points=list(points.values()))
+            self._invalidate_video_dependent_results()
+            self.statusBar().showMessage("프레임 좌표 검토 완료. 보정 분석을 다시 실행하고 세션을 저장해.", 9000)
+        except (ValueError, KeyError, RuntimeError) as error:
+            QMessageBox.warning(self, "좌표 검토", str(error))
+
     def run_test_analysis(self, mode):
         """Test 탭의 distance/geometry 모델. 원본 ratio-only 결과와 별도 저장.
 
@@ -5304,11 +5395,6 @@ class MainWindow(QMainWindow):
         if self.analysis_busy:
             return
         missing = []
-        if len(self.audio_slots) != 2 or any(a is None for a in self.audio_slots):
-            missing.append("two audio files")
-        if (not self.events or len(self.label_paths) != len(self.audio_slots)
-            or not all(self.label_paths)):
-            missing.append("N channel-specific USV label files")
         if self.tracking_df is None:
             missing.append("SLEAP or DeepLabCut tracking results")
         if not self.anchor_mapping:
@@ -5316,19 +5402,32 @@ class MainWindow(QMainWindow):
         if not self._sync_is_ready():
             missing.append("both Audio/Video Sync markers")
         if not self.geometry or not self.empirical_cfg:
-            missing.append("measured geometry + empirical parameters")
+            missing.append("Geometry 직접 입력에서 설정 후 확인 (JSON 불필요)")
         if self.empirical_threshold is None:
             missing.append("manual corrected log-ratio threshold")
         if missing:
             QMessageBox.warning(self, "Experimental model", "Required: " + ", ".join(missing))
             return
-        if not self._audio_event_preflight():
+        if (np.array_equal(self.geometry.pixel_to_meter_h, np.eye(3))
+            and not (self.geometry.calibration_info or {}).get("absolute_calibration")):
+            QMessageBox.warning(self, "영상 축척",
+                "현재 단위행렬은 영상 1픽셀을 1미터로 처리해. Geometry에서 실측 축척을 "
+                "입력하거나 몸길이 기반 추정을 적용한 뒤 분석해.")
             return
+        selection = self._choose_analysis_inputs(corrected=True)
+        if selection is None:
+            return
+        audio, events, subjects = selection
+        mapping = {
+            "track_to_mouse": {track: subject for track, subject in self.anchor_mapping["track_to_mouse"].items()
+                               if subject in subjects.values()},
+            "mouse_to_channel": {subject: channel for channel, subject in subjects.items()},
+        }
         try:
-            subjects = self.channel_subjects()
-            # Require explicit Channel -> Subject -> SLEAP Track matching.
-            # A matching set of IDs alone does NOT establish the association.
-            validate_audio_video_mapping(self.anchor_mapping, subjects)
+            validate_audio_video_mapping(self.anchor_mapping, self.channel_subjects(), allow_partial=True)
+            validate_audio_video_mapping(mapping, subjects)
+            tracks = with_reviewed_poses(self.tracking_df, self.pose_review,
+                                         self.ui.line_video_path.text(), mapping["track_to_mouse"], self.video_fps)
         except Exception as error:
             QMessageBox.warning(self, "Subject IDs", str(error))
             return
@@ -5338,8 +5437,8 @@ class MainWindow(QMainWindow):
         self.ui.btn_run_analysis.setEnabled(False)
         job = ComputeJob(
             self.analysis_generation, run_empirical_assignment,
-            tuple(self.audio_slots), tuple(self.events), self.tracking_df,
-            self.anchor_mapping, self.geometry, self.empirical_cfg,
+            audio, events, tracks,
+            mapping, self.geometry, self.empirical_cfg,
             self.empirical_threshold, subjects, self.sync,
             mode == "distance",
             self.ui.spin_n_fft.value(), self.ui.spin_hop_length.value(),
@@ -5433,7 +5532,7 @@ class MainWindow(QMainWindow):
         A manually chosen threshold requires no training file, but any
         threshold tuning on these labels still demands independent holdout.
         """
-        from voc_assign.ratio_corr import validate_empirical_predictions
+        from voc_assign.ratio_corr import match_validation_events, validate_empirical_predictions
         if not any(self.analysis_results.values()):
             QMessageBox.information(self, "Validation", "분석 결과를 먼저 생성하세요.")
             return
@@ -5454,30 +5553,28 @@ class MainWindow(QMainWindow):
                 raise ValueError("Ground truth must contain onset_s, offset_s, mouse_id.")
             ground["onset_s"] = pd.to_numeric(ground["onset_s"], errors="raise")
             ground["offset_s"] = pd.to_numeric(ground["offset_s"], errors="raise")
-            ground["mouse_id"] = ground["mouse_id"].astype(str)
+            times = ground[["onset_s", "offset_s"]].to_numpy(dtype=float)
+            if (not np.isfinite(times).all() or (times[:, 0] < 0).any()
+                or (times[:, 1] <= times[:, 0]).any()):
+                raise ValueError("Each ground-truth interval needs finite times with 0 <= onset < offset.")
+            if ground["mouse_id"].isna().any() or ground["mouse_id"].astype(str).str.strip().eq("").any():
+                raise ValueError("Each ground-truth interval needs a mouse_id.")
+            ground["mouse_id"] = ground["mouse_id"].astype(str).str.strip()
             report = {}
             for mode, results in self.analysis_results.items():
                 predicted, truth = [], []
-                matched_rows = set()
-                for result in results:
-                    diff = (ground.onset_s - result.event.onset_s).abs() + (
-                        ground.offset_s - result.event.offset_s
-                    ).abs()
-                    if diff.empty:
-                        continue
-                    row = int(diff.idxmin())
-                    if diff.loc[row] > 0.010 or row in matched_rows:
-                        continue
-                    matched_rows.add(row)
+                subjects = self._ratio_result_subjects(results)
+                for index, row in match_validation_events(results, times):
+                    result = results[index]
                     # 기하학적 기각 결과는 반드시 미할당(None)으로 평가.
                     # 그렇지 않으면 ratio-only 예측을 대신 사용해 보정 정확도를
                     # 부풀리게 된다.
                     if result.method == "ratio-only":
-                        guess = self.channel_subjects().get(result.channel_id)
+                        guess = subjects.get(result.channel_id)
                     else:
                         guess = result.mouse_id
                     predicted.append(guess)
-                    truth.append(ground.loc[row, "mouse_id"])
+                    truth.append(ground["mouse_id"].iat[row])
                 if truth:
                     metrics = validate_empirical_predictions(predicted, truth)
                     metrics["matched"] = len(truth)
@@ -5609,7 +5706,7 @@ class MainWindow(QMainWindow):
         if not visible_calls:
             return
 
-        channel_subjects = self.channel_subjects()
+        channel_subjects = self._ratio_result_subjects(visible_calls)
         for channel, (plot, image, _) in enumerate(self.spectrogram_views):
             low_y, high_y = plot.viewRange()[1]
             if not np.isfinite([low_y, high_y]).all() or high_y <= low_y:
@@ -5947,10 +6044,10 @@ class MainWindow(QMainWindow):
             ) if index < len(self.label_events) else []
             for index in range(len(self.audio_slots))
         ]
-        subjects = self.channel_subjects()
         results = self.analysis_results.get(
             self.active_overlay_mode, []
         ) if self.active_overlay_mode else []
+        subjects = self._ratio_result_subjects(results)
         annotations = sorted(
             (
                 float(row.event.onset_s),float(row.event.offset_s),
@@ -6059,8 +6156,12 @@ class MainWindow(QMainWindow):
                 for i, path in enumerate(self.label_paths)
             ],
             "tracking": self.tracking_path,
+            "pose_review": self.pose_review,
             "tracking_csv_spec": self.tracking_csv_spec,
-            "geometry": getattr(self, "geometry_path", None),
+            "geometry": None if self.geometry is not None else getattr(self, "geometry_path", None),
+            "geometry_settings": settings_to_dict(self.geometry, self.empirical_cfg),
+            "test_selected_channels": getattr(self, "test_selected_channels", None),
+            "ratio_selected_channels": getattr(self, "ratio_selected_channels", None),
             # User-selected zero-centered natural-log ratio threshold.
             # Keep the legacy object key for old readers, but no training file.
             "training_path": None,
@@ -6089,7 +6190,11 @@ class MainWindow(QMainWindow):
             "spec_fmin_khz": self.spec_freq_min_spin.value(),
             "spec_fmax_khz": self.spec_freq_max_spin.value(),
             "spec_window_ms": self.spec_window_ms_spin.value(),
-            "view_start_ms": self.window_start_ms,
+            "view_start_ms": (round(self._manual_spec_range[0] * 1000)
+                              if self._manual_spec_range else self.window_start_ms),
+            "audio_cursor_ms": self._audio_cursor_ms,
+            "manual_time_range_s": self._manual_spec_range,
+            "manual_freq_range_hz": self._manual_freq_range,
             "color_levels_db": list(self.spectrogram_levels_db),
             "results": {
                 mode: [asdict(x) for x in rows]
@@ -6155,6 +6260,7 @@ class MainWindow(QMainWindow):
             label_files = [row.get("path") for row in label_rows_saved]
             other_paths = [
                 payload.get(key) for key in ("video", "tracking", "geometry")
+                if key != "geometry" or not payload.get("geometry_settings")
             ]
             for source in paths + response_files + label_files + other_paths:
                 if source and not Path(source).is_file():
@@ -6303,6 +6409,8 @@ class MainWindow(QMainWindow):
             # A saved FPS is never used for synchronization or frame timestamps.
             # Re-read the actual media, including when restoring an old session.
             saved_fps = payload.get("video_fps")
+            self._play_all_active = False
+            self.player.stop()
             self.video_fps = None
             self.video_fps_label.setText("— (load video)")
             fps_changed = False
@@ -6321,16 +6429,18 @@ class MainWindow(QMainWindow):
                         )
                     except (TypeError, ValueError):
                         fps_changed = True
-                self.ui.line_video_path.setText(video)
-                self.player.setSource(QUrl.fromLocalFile(video))
-                self.has_video = True
-                self.ui.btn_play_all.setEnabled(True)
-                self.btn_video_play.setEnabled(True)
-                self._update_video_play_buttons()
+            self.has_video = bool(video)
+            self.ui.line_video_path.setText(video or "")
+            self.player.setSource(QUrl.fromLocalFile(video) if video else QUrl())
+            self._on_video_duration(self.player.duration() if video else 0)
+            self.ui.btn_play_all.setEnabled(self.has_video)
+            self.btn_video_play.setEnabled(self.has_video)
+            self._update_video_play_buttons()
 
             # Label state was restored per channel before _apply_audio_update.
             self._recompute_label_events()
             self.tracking_path = payload.get("tracking")
+            self.pose_review = payload.get("pose_review")
             self.tracking_csv_spec = payload.get("tracking_csv_spec")
             if self.tracking_path:
                 if self.video_fps is None:
@@ -6358,6 +6468,8 @@ class MainWindow(QMainWindow):
                 self.tracking_df = None
                 self.ui.line_tracking_file.clear()
 
+            self.test_selected_channels = payload.get("test_selected_channels")
+            self.ratio_selected_channels = payload.get("ratio_selected_channels")
             self.anchor_mapping = payload.get("anchor_mapping")
             # Legacy session mapping (track_to_mouse only) must be re-confirmed.
             # Display invalid state; empirical analysis will reject it.
@@ -6367,7 +6479,12 @@ class MainWindow(QMainWindow):
             self.training_path = None
             self.geometry = None
             self.empirical_cfg = None
-            if self.geometry_path:
+            self.label_geometry.setText("Geometry: none (ratio-only)")
+            if payload.get("geometry_settings"):
+                self.geometry, self.empirical_cfg = settings_from_dict(payload["geometry_settings"])
+                self.geometry_path = None
+                self.label_geometry.setText("Geometry: 세션의 직접 입력 설정")
+            elif self.geometry_path:
                 self.geometry = load_geometry_json(self.geometry_path)
                 settings = json.loads(
                     Path(self.geometry_path).read_text(encoding="utf-8")
@@ -6417,15 +6534,8 @@ class MainWindow(QMainWindow):
                     }
                 return AssignmentResult(**rec)
 
-            if fps_changed:
-                self.statusBar().showMessage(
-                    "Video FPS differs from the saved session. "
-                    "Saved analysis results were discarded; run analysis again.",
-                    12000
-                )
-            for mode, records in (
-                {} if fps_changed else payload.get("results", {})
-            ).items():
+            skipped_video_results = False
+            for mode, records in payload.get("results", {}).items():
                 if mode not in self.analysis_results:
                     continue
                 # Earlier saved results do not record their ratio-only dB
@@ -6435,8 +6545,12 @@ class MainWindow(QMainWindow):
                     continue
                 # Legacy fitted boundaries are incompatible with new
                 # zero-centered direct-input rules. Recompute corrected modes.
-                if mode in ("distance", "geometry") and not has_manual_threshold:
-                    continue
+                if mode in ("distance", "geometry"):
+                    if fps_changed or self.video_fps is None:
+                        skipped_video_results |= bool(records)
+                        continue
+                    if not has_manual_threshold:
+                        continue
                 self.analysis_results[mode] = [restore_result(rec) for rec in records]
             self.ui.text_result.setPlainText(
                 self._results_csv_text(self.analysis_results["ratio"])
@@ -6454,13 +6568,27 @@ class MainWindow(QMainWindow):
                             or self.analysis_results["distance"]
                             or self.analysis_results["ratio"])
             self.export_button.setEnabled(bool(self.results))
-            position = max(0, min(
-                int(payload.get("view_start_ms", 0)),
-                self.ui.slider_timeline_audio.maximum()
-            ))
-            self.ui.slider_timeline_audio.setValue(position)
-            self.draw_audio(position, force=True)
-            self.statusBar().showMessage(f"Session loaded: {path}", 7000)
+            total_ms = self.ui.slider_timeline_audio.maximum()
+            start = int(payload.get("view_start_ms", 0))
+            self.window_start_ms = max(0, min(start, total_ms - self._spectrogram_span_ms()))
+            time_range = payload.get("manual_time_range_s")
+            if time_range:
+                left, right = map(float, time_range)
+                if 0 <= left < right <= total_ms / 1000 + 0.001 and 0.005 <= right - left <= 10:
+                    self._manual_spec_range = (left, right)
+            freq_range = payload.get("manual_freq_range_hz")
+            if freq_range:
+                low, high = map(float, freq_range)
+                if np.isfinite([low, high]).all() and low < high:
+                    self._manual_freq_range = (low, high)
+            position = max(0, min(int(payload.get("audio_cursor_ms", start)), total_ms))
+            with QSignalBlocker(self.ui.slider_timeline_audio):
+                self.ui.slider_timeline_audio.setValue(position)
+            self.draw_audio(position, keep_window=True)
+            message = f"Session loaded: {path}"
+            if skipped_video_results:
+                message += " | Video timing unavailable or changed. Recompute distance/geometry results."
+            self.statusBar().showMessage(message, 12000)
         except Exception as error:
             QMessageBox.critical(self, "Session load", str(error))
 

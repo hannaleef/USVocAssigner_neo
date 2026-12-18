@@ -6,7 +6,7 @@ from pathlib import Path
 
 # Visual Studio에서 executor/main.py를 직접 실행하더라도
 # 프로젝트 루트의 ui/, audio/, video/, voc_assign/를 찾도록 설정한다.
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[1]))
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
@@ -17,7 +17,7 @@ from ui.controller import MainWindow
 def main():
     app = QApplication(sys.argv)
     app.setStyle("Fusion")  # 표준 Qt widget painter 사용
-    qss_path = Path(__file__).resolve().parents[1] / "ui" / "style.qss"
+    qss_path = PROJECT_ROOT / "ui" / "style.qss"
     if qss_path.exists():
         app.setStyleSheet(qss_path.read_text(encoding="utf-8"))
     else:
