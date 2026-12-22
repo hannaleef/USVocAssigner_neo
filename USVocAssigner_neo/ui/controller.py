@@ -46,6 +46,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
 from .ui_mainwindow import Ui_MainWindow
+from .usv_detection import DetectionPanel, add_label_box
 from .geometry_editor import GeometryEditor, settings_to_dict, settings_from_dict
 from audio.data_load import (
     load_audio, load_labels, inspect_delimited_file, read_delimited_table
@@ -954,7 +955,15 @@ class AllMediaWindow(QWidget):
                 intervals, starts, prefix_ends = main._label_boundary_index[index]
                 low = bisect_left(prefix_ends, start)
                 high = bisect_right(starts, stop)
-                for onset_s, offset_s in intervals[low:high]:
+                for pos in range(low, high):
+                    onset_s, offset_s = intervals[pos]
+                    if offset_s < start:
+                        continue
+                    event = main._label_box_index[index][pos]
+                    rectangle = add_label_box(plot, event)
+                    if rectangle is not None:
+                        view["items"].append(rectangle)
+                        continue
                     for x, pen in (
                         (onset_s, pg.mkPen("#B8EE88", width=1.5)),
                         (offset_s, pg.mkPen(
@@ -1210,6 +1219,8 @@ class MainWindow(QMainWindow):
         self._setup_audio_calibration_controls()
         # Input Files GroupBox: create one USV label file row per audio channel.
         self._setup_label_controls()
+        self.usv_detection_panel = DetectionPanel(self, ExportJob)
+        self.ui.verticalLayout_5.insertWidget(1, self.usv_detection_panel)
         self._refresh_calibration_rows()
         # Qt Designer 원본은 그대로 두고 Splitter·패널·스크롤만 런타임 보정.
         self._setup_responsive_layout()
@@ -5107,6 +5118,8 @@ class MainWindow(QMainWindow):
         """Cancel long-running MP4 export before closing the media viewer."""
         if self.export_cancel is not None:
             self.export_cancel.set()
+        if hasattr(self, "usv_detection_panel"):
+            self.usv_detection_panel.cancel()
         if self._all_media_window is not None:
             self._all_media_window.close()
             self._all_media_window = None
@@ -5623,14 +5636,11 @@ class MainWindow(QMainWindow):
             # prefix_max_end is monotone and allows finding even intervals
             # that started long before the current viewport but overlap it.
             built = []
+            box_index = []
             for channel_events in label_sources:
-                intervals = sorted(
-                    (
-                        (float(event.onset_s), float(event.offset_s))
-                        for event in channel_events
-                    ),
-                    key=lambda interval: interval[0]
-                )
+                ordered = sorted(channel_events, key=lambda event: event.onset_s)
+                box_index.append(ordered)
+                intervals = [(float(event.onset_s), float(event.offset_s)) for event in ordered]
                 starts = [interval[0] for interval in intervals]
                 prefix_max_end = []
                 largest_end = float("-inf")
@@ -5639,6 +5649,7 @@ class MainWindow(QMainWindow):
                     prefix_max_end.append(largest_end)
                 built.append((intervals, starts, prefix_max_end))
             self._label_boundary_index = built
+            self._label_box_index = box_index
             self._label_boundary_index_signature = source_signature
 
         onset_pen = pg.mkPen("#B8EE88", width=1.6, style=Qt.PenStyle.SolidLine)
@@ -5658,8 +5669,14 @@ class MainWindow(QMainWindow):
             intervals, starts, prefix_max_end = self._label_boundary_index[channel]
             first = bisect_left(prefix_max_end, visible_left)
             last = bisect_right(starts, visible_right)
-            for onset_s, offset_s in intervals[first:last]:
+            for pos in range(first, last):
+                onset_s, offset_s = intervals[pos]
                 if offset_s < visible_left:
+                    continue
+                event = self._label_box_index[channel][pos]
+                rectangle = add_label_box(plot, event)
+                if rectangle is not None:
+                    self.label_boundary_items.append((plot, rectangle))
                     continue
                 for x_seconds, pen in ((onset_s, onset_pen), (offset_s, offset_pen)):
                     # The plot clips offscreen ends; avoid creating those items.
