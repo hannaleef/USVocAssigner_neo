@@ -1,4 +1,4 @@
-name: Build experimental Windows EXE
+name: Build and publish unified Windows distribution
 on:
   push:
     branches: [feature/usvseg-detection]
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -18,14 +18,20 @@ jobs:
         working-directory: USVocAssigner_neo
     steps:
       - uses: actions/checkout@v4
-      - name: Build using the existing project script
+      - name: Build the application and root launcher
         run: .\build.ps1
-      - name: Check detector tests and executable
+      - name: Check detector tests and executable layout
         run: |
           & '.\.build-venv\Scripts\python.exe' -m unittest discover -s tests -p test_usv_detect.py -v
           if ($LASTEXITCODE -ne 0) { throw 'Detector tests failed' }
-          if (!(Test-Path '.\dist\USVocAssigner\USVocAssigner.exe' -PathType Leaf)) {
-            throw 'Expected executable was not created'
+          foreach ($file in @('.\dist\USVocAssigner\USVocAssigner.exe', '.\USVocAssigner.exe', '..\USVocAssigner.exe')) {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing executable: $file" }
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $file))
+            if ($bytes.Length -lt 2 -or $bytes[0] -ne 77 -or $bytes[1] -ne 90) { throw "Not a Windows executable: $file" }
+          }
+          if (!(Test-Path '.\dist\USVocAssigner\_internal' -PathType Container)) { throw 'Missing runtime dependencies' }
+          foreach ($legacy in @('dist_gpu', 'dist_gpu_geometry', 'dist_selection_spatial_20261124')) {
+            if (Test-Path -LiteralPath $legacy) { throw "Obsolete distribution remains: $legacy" }
           }
       - name: Upload complete one-directory distribution
         uses: actions/upload-artifact@v4
@@ -34,3 +40,22 @@ jobs:
           path: USVocAssigner_neo/dist/USVocAssigner/
           if-no-files-found: error
           retention-days: 7
+      - name: Commit the single latest distribution to the feature branch
+        if: github.ref == 'refs/heads/feature/usvseg-detection'
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tooLarge = Get-ChildItem '.\USVocAssigner_neo\dist' -Recurse -File | Where-Object Length -gt 100MB
+          if ($tooLarge) { throw "GitHub file limit exceeded: $($tooLarge.Name -join ', ')" }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -u -- USVocAssigner_neo/dist_gpu USVocAssigner_neo/dist_gpu_geometry USVocAssigner_neo/dist_selection_spatial_20261124
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage deletion of obsolete distributions' }
+          git add -f -- USVocAssigner.exe USVocAssigner_neo/USVocAssigner.exe USVocAssigner_neo/dist
+          if ($LASTEXITCODE -ne 0) { throw 'Could not stage new distribution' }
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) { Write-Host 'Distribution already current'; exit 0 }
+          git commit -m "Publish unified Windows dist with root launcher"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not commit distribution' }
+          git push origin "HEAD:refs/heads/feature/usvseg-detection"
+          if ($LASTEXITCODE -ne 0) { throw 'Could not push distribution' }

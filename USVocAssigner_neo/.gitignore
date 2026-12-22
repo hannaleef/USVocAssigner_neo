@@ -4,3 +4,8 @@ __pycache__/
 *.pyc
 build/
 dist/
+.build-dist-staging-*/
+.build-dist-previous-*/
+.build-venv/
+.uv-cache/
+.managed-python/
