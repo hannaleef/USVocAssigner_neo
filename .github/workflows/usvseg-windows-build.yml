@@ -1,0 +1,36 @@
+name: Build experimental Windows EXE
+on:
+  push:
+    branches: [feature/usvseg-detection]
+    paths: ['.github/workflows/usvseg-windows-build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: USVocAssigner_neo
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build using the existing project script
+        run: .\build.ps1
+      - name: Check detector tests and executable
+        run: |
+          & '.\.build-venv\Scripts\python.exe' -m unittest discover -s tests -p test_usv_detect.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Detector tests failed' }
+          if (!(Test-Path '.\dist\USVocAssigner\USVocAssigner.exe' -PathType Leaf)) {
+            throw 'Expected executable was not created'
+          }
+      - name: Upload complete one-directory distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: USVocAssigner-Windows-USVSEG
+          path: USVocAssigner_neo/dist/USVocAssigner/
+          if-no-files-found: error
+          retention-days: 7
