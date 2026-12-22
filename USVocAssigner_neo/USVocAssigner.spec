@@ -5,7 +5,7 @@ a = Analysis(
     ['executor/main.py'],
     pathex=['.'],
     binaries=[('vendor/uv.exe', 'vendor')],
-    datas=[('ui/style.qss', 'ui'), ('video/dlc_superanimal_worker.py', 'video')],
+    datas=[('ui/style.qss', 'ui'), ('video/dlc_superanimal_worker.py', 'video'), ('audio/USVSEG_LICENSE.txt', 'audio')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
